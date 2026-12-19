@@ -22,6 +22,7 @@ const nombresSecciones = {
   modelos: 'Modelos',
   servicios: 'Servicios y calidades',
   precios: 'Precios',
+  calculadora: 'Calculadora automática de precios',
   consultas: 'Consultas del cotizador',
   terminos: 'Términos y condiciones',
   errores: 'Centro de errores'
@@ -876,6 +877,228 @@ async function guardarTerminos() {
     updateTermsState();
   }
 }
+
+// =====================================================
+// CALCULADORA AUTOMÁTICA DE PRECIOS DE PROVEEDOR
+// Reglas: merma 5%; ganancia mínima $30.000 genérica y
+// $40.000 OEM/original; redondeo hacia arriba a $5.000.
+// =====================================================
+const CALC_MERMA_RATE = 0.05;
+const CALC_MARGIN = { generica: 30000, oem: 40000, original: 40000 };
+let supplierCalculatedRows = [];
+
+function calcNormalize(value) {
+  return String(value ?? '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es');
+}
+
+function calcParseMoney(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return NaN;
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (!digits) return NaN;
+  let amount = Number(digits);
+  // En los listados del proveedor, valores cortos representan miles.
+  if (amount > 0 && amount < 10000) amount *= 1000;
+  return Number.isSafeInteger(amount) && amount <= 100000000 ? amount : NaN;
+}
+
+function calcQuality(reference, model, service) {
+  const text = `${reference || ''} ${model || ''} ${service || ''}`.toLocaleUpperCase('es');
+  // La presencia explícita de marco identifica la variante OEM/Premium.
+  if (/\bC\s*\/\s*M\b|CON\s+MARCO/.test(text)) return 'oem';
+  if (/\bOLED\b|\bAMOLED\b/.test(text)) return 'original';
+  if (/\bINCELL\b|\bAAA\b/.test(text)) return 'generica';
+  if (/\bOEM\b|\bPREMIUM\b/.test(text)) return 'oem';
+  return '';
+}
+
+function calcSplitLine(line, delimiter) {
+  const cells = [];
+  let value = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (char === '"' && line[i + 1] === '"' && quoted) { value += '"'; i++; }
+    else if (char === '"') quoted = !quoted;
+    else if (char === delimiter && !quoted) { cells.push(value.trim()); value = ''; }
+    else value += char;
+  }
+  cells.push(value.trim());
+  return cells;
+}
+
+function calcDetectDelimiter(line) {
+  const candidates = [',', ';', '\t', '|'];
+  return candidates.map(delimiter => ({ delimiter, count: calcSplitLine(line, delimiter).length }))
+    .sort((a, b) => b.count - a.count)[0].delimiter;
+}
+
+function calcCleanModelFromReference(value) {
+  // Cuando el proveedor llama "referencia" a la columna del modelo,
+  // elimina únicamente etiquetas de calidad/marco que estén mezcladas allí.
+  return String(value ?? '')
+    .replace(/\b(?:INCELL|AAA|OLED|AMOLED|OEM|PREMIUM)\b/gi, ' ')
+    .replace(/\b(?:C\s*\/\s*M|S\s*\/\s*M|CON\s+MARCO|SIN\s+MARCO)\b/gi, ' ')
+    .replace(/[\s_-]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function calcParseSupplierText(text) {
+  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.length < 2) throw new Error('El listado debe tener encabezados y al menos un registro.');
+  const delimiter = calcDetectDelimiter(lines[0]);
+  const matrix = lines.map(line => calcSplitLine(line, delimiter));
+  const normalizeHeader = value => calcNormalize(value).replace(/[^a-z0-9]/g, '');
+  const headers = matrix[0].map(normalizeHeader);
+  const findColumn = aliases => headers.findIndex(header => aliases.includes(header));
+  const explicitModelColumn = findColumn(['modelo', 'model', 'equipo', 'referenciaequipo']);
+  const supplierReferenceColumn = findColumn(['referencia']);
+  // Muchos proveedores entregan exactamente: marca,referencia,precio.
+  // En ese formato "referencia" contiene el nombre del modelo y, a veces,
+  // también la etiqueta de calidad (por ejemplo: "Y8P OLED").
+  const modelComesFromReference = explicitModelColumn < 0 && supplierReferenceColumn >= 0;
+  const columns = {
+    marca: findColumn(['marca', 'brand', 'fabricante']),
+    modelo: modelComesFromReference ? supplierReferenceColumn : explicitModelColumn,
+    servicio: findColumn(['servicio', 'service', 'tiposervicio']),
+    referencia: modelComesFromReference ? -1 : findColumn(['referencia', 'repuesto', 'pantalla', 'descripcion', 'detalle', 'calidad']),
+    precio: findColumn(['precio', 'costo', 'valor', 'price', 'cost', 'precioproveedor'])
+  };
+  if (columns.marca < 0 || columns.modelo < 0 || columns.precio < 0) {
+    throw new Error('No reconozco los encabezados. Formatos admitidos: marca,referencia,precio o marca,modelo,precio (también puedes incluir servicio y referencia).');
+  }
+  return matrix.slice(1).map((cells, index) => {
+    const get = key => columns[key] >= 0 ? (cells[columns[key]] || '').trim() : '';
+    const marca = get('marca');
+    const sourceModel = get('modelo');
+    // El nombre visible del modelo nunca debe conservar etiquetas guía del proveedor.
+    // Se usan para detectar calidad/marco, pero no forman parte del nombre del equipo.
+    const modelo = calcCleanModelFromReference(sourceModel);
+    const servicio = get('servicio') || 'cambio_pantalla';
+    const referencia = modelComesFromReference ? sourceModel : get('referencia');
+    const costo = calcParseMoney(get('precio'));
+    if (!marca || !modelo || !Number.isFinite(costo) || costo <= 0) {
+      return { sourceLine: index + 2, marca, modelo, servicio, referencia, costo, calidad: '', error: 'Falta marca, referencia/modelo o precio válido.' };
+    }
+    const calidad = calcQuality(referencia, sourceModel, servicio);
+    const merma = Math.ceil(costo * CALC_MERMA_RATE);
+    const gananciaMinima = calidad ? CALC_MARGIN[calidad] : 0;
+    const precioMinimo = costo + merma + gananciaMinima;
+    const precio = calidad ? Math.ceil(precioMinimo / 5000) * 5000 : 0;
+    return { sourceLine: index + 2, marca, modelo, servicio, referencia, costo, merma, gananciaMinima, precio, calidad, gananciaReal: precio ? precio - costo - merma : 0, error: '' };
+  });
+}
+
+function calcFormat(value) { return formatCOP(Number(value) || 0); }
+
+function renderSupplierCalculated() {
+  const rows = supplierCalculatedRows;
+  const valid = rows.filter(row => !row.error && row.calidad && row.precio > 0);
+  const unresolved = rows.filter(row => !row.error && !row.calidad);
+  const invalid = rows.filter(row => row.error);
+  $('#supplierCalcCount').textContent = `${rows.length} ${rows.length === 1 ? 'registro' : 'registros'}`;
+  $('#supplierCalcSummary').innerHTML = `
+    <article class="stat-card"><span class="stat-label">Listos</span><strong>${valid.length}</strong><small>Con precio calculado</small></article>
+    <article class="stat-card"><span class="stat-label">Por clasificar</span><strong>${unresolved.length}</strong><small>Requieren calidad manual</small></article>
+    <article class="stat-card"><span class="stat-label">Con errores</span><strong>${invalid.length}</strong><small>Revisar datos de origen</small></article>`;
+  if (!rows.length) {
+    $('#supplierCalcTable').innerHTML = '<p class="empty-state">No hay resultados para mostrar.</p>';
+  } else {
+    $('#supplierCalcTable').innerHTML = `<div class="table-wrapper"><table class="admin-table"><thead><tr><th>Equipo / referencia</th><th>Calidad</th><th>Costo</th><th>Merma 5%</th><th>Ganancia</th><th>Precio venta</th><th>Estado</th></tr></thead><tbody>${rows.map((row, index) => {
+      const qualitySelect = `<select class="calc-quality-select" data-calc-index="${index}" aria-label="Calidad para ${escapeHTML(row.modelo || 'registro')}"><option value="">Seleccionar</option><option value="generica" ${row.calidad === 'generica' ? 'selected' : ''}>Genérica</option><option value="oem" ${row.calidad === 'oem' ? 'selected' : ''}>OEM / Premium</option><option value="original" ${row.calidad === 'original' ? 'selected' : ''}>Original</option></select>`;
+      return `<tr><td><span class="table-primary">${escapeHTML(row.marca)} ${escapeHTML(row.modelo)}</span></td><td>${qualitySelect}</td><td>${row.costo ? calcFormat(row.costo) : '—'}</td><td>${row.merma ? calcFormat(row.merma) : '—'}</td><td>${row.gananciaMinima ? calcFormat(row.gananciaMinima) : '—'}</td><td><strong>${row.precio ? calcFormat(row.precio) : '—'}</strong></td><td>${row.error ? `<span class="row-badge">${escapeHTML(row.error)}</span>` : row.calidad ? '<span class="row-badge">Calculado</span>' : '<span class="row-badge">Pendiente</span>'}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
+  }
+  const canExport = valid.length > 0 && invalid.length === 0 && unresolved.length === 0;
+  $('#exportCalculatedCsv').disabled = !canExport;
+  $('#addCalculatedToCatalog').disabled = !canExport;
+}
+
+function recalculateSupplierRow(row) {
+  if (!row.calidad || !CALC_MARGIN[row.calidad] || !row.costo) {
+    row.precio = 0; row.gananciaMinima = 0; row.gananciaReal = 0; return;
+  }
+  row.merma = Math.ceil(row.costo * CALC_MERMA_RATE);
+  row.gananciaMinima = CALC_MARGIN[row.calidad];
+  row.precio = Math.ceil((row.costo + row.merma + row.gananciaMinima) / 5000) * 5000;
+  row.gananciaReal = row.precio - row.costo - row.merma;
+}
+
+function calculatedCsvText() {
+  const rows = supplierCalculatedRows.filter(row => !row.error && row.calidad && row.precio > 0);
+  const quote = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+  return ['marca,modelo,servicio,calidad,precio', ...rows.map(row => [row.marca, row.modelo, row.servicio, row.calidad, row.precio].map(quote).join(','))].join('\r\n');
+}
+
+function downloadTextFile(filename, content) {
+  const blob = new Blob(['\uFEFF', content], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url; anchor.download = filename; document.body.appendChild(anchor); anchor.click(); anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+function processSupplierList() {
+  const message = $('#supplierCalcMessage');
+  try {
+    supplierCalculatedRows = calcParseSupplierText($('#supplierInput').value);
+    renderSupplierCalculated();
+    message.textContent = `Procesamiento terminado. Se analizaron ${supplierCalculatedRows.length} registros. Revisa los que estén pendientes.`;
+  } catch (error) {
+    supplierCalculatedRows = [];
+    renderSupplierCalculated();
+    message.textContent = error.message;
+  }
+}
+
+$('#processSupplierList').addEventListener('click', processSupplierList);
+$('#clearSupplierList').addEventListener('click', () => {
+  $('#supplierInput').value = '';
+  $('#supplierCalcMessage').textContent = '';
+  supplierCalculatedRows = [];
+  renderSupplierCalculated();
+});
+$('#supplierFile').addEventListener('change', async event => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try { $('#supplierInput').value = await file.text(); $('#supplierCalcMessage').textContent = `Archivo cargado: ${file.name}. Pulsa Procesar y calcular.`; }
+  catch (error) { $('#supplierCalcMessage').textContent = `No se pudo leer el archivo: ${error.message}`; }
+});
+$('#downloadSupplierTemplate').addEventListener('click', () => downloadTextFile('plantilla_proveedor_techlag.csv', 'marca,modelo,servicio,referencia,precio\r\nSamsung,Galaxy A12,cambio_pantalla,Incell S/M,125\r\nSamsung,Galaxy A12,cambio_pantalla,OLED C/M,180'));
+$('#exportCalculatedCsv').addEventListener('click', () => {
+  if ($('#exportCalculatedCsv').disabled) return;
+  downloadTextFile('catalogo_techlag_calculado.csv', calculatedCsvText());
+});
+$('#addCalculatedToCatalog').addEventListener('click', () => {
+  if ($('#addCalculatedToCatalog').disabled) return;
+  const additions = supplierCalculatedRows.filter(row => !row.error && row.calidad && row.precio > 0)
+    .map(row => createRow(row.marca, row.modelo, row.servicio, row.calidad, row.precio));
+  const combined = cloneRows(datos);
+  const existing = new Set(combined.map(row => [keyOf(row.marca), keyOf(row.modelo), keyOf(row.servicio), keyOf(row.calidad)].join('\u0000')));
+  const duplicates = additions.filter(row => existing.has([keyOf(row.marca), keyOf(row.modelo), keyOf(row.servicio), keyOf(row.calidad)].join('\u0000')));
+  if (duplicates.length) {
+    $('#supplierCalcMessage').textContent = `No se agregaron registros: ${duplicates.length} combinación(es) ya existen en el catálogo. Corrige o elimina los duplicados del listado.`;
+    return;
+  }
+  combined.push(...additions);
+  const validationError = validateAllRows(combined);
+  if (validationError) { $('#supplierCalcMessage').textContent = validationError; return; }
+  datos = combined;
+  renderAll();
+  $('#supplierCalcMessage').textContent = `${additions.length} registros agregados al borrador. Pulsa “Guardar cambios” para publicarlos.`;
+  showMessage(`${additions.length} precios agregados al borrador. Recuerda guardar los cambios.`);
+});
+$('#supplierCalcTable').addEventListener('change', event => {
+  const select = event.target.closest('.calc-quality-select');
+  if (!select) return;
+  const index = Number(select.dataset.calcIndex);
+  const row = supplierCalculatedRows[index];
+  if (!row || row.error) return;
+  row.calidad = select.value;
+  recalculateSupplierRow(row);
+  renderSupplierCalculated();
+});
 
 // Navigation
 $$('.nav-item').forEach(button => button.addEventListener('click', () => showSection(button.dataset.section)));

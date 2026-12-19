@@ -22,6 +22,7 @@
         <button type="button" class="nav-item" data-section="modelos"><span class="nav-icon">▣</span> Modelos <span class="nav-count" id="navModelos">0</span></button>
         <button type="button" class="nav-item" data-section="servicios"><span class="nav-icon">⌁</span> Servicios</button>
         <button type="button" class="nav-item" data-section="precios"><span class="nav-icon">＄</span> Precios</button>
+        <button type="button" class="nav-item" data-section="calculadora"><span class="nav-icon">⌗</span> Calculadora de precios</button>
       </nav>
 
       <div class="sidebar-section-label tools-label">ANÁLISIS Y SISTEMA</div>
@@ -127,6 +128,41 @@
         <p class="table-footnote">Editar un precio modifica el borrador local. Pulsa <strong>Guardar cambios</strong> para que el servidor lo escriba en el catálogo.</p>
       </section>
 
+      <section id="section-calculadora" class="admin-section">
+        <div class="section-toolbar">
+          <div><span class="panel-kicker">HERRAMIENTA DE COSTOS</span><h2>Calculadora automática de precios</h2><p>Pega o carga el listado del proveedor. La herramienta clasifica la calidad, calcula merma y ganancia, y prepara filas compatibles con el catálogo.</p></div>
+        </div>
+        <article class="content-card" style="padding:22px;margin-bottom:18px">
+          <div class="card-heading"><div><h3>Reglas aplicadas</h3><p>Configuración fija para esta calculadora.</p></div></div>
+          <div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin:14px 0">
+            <article class="stat-card"><span class="stat-label">Merma</span><strong>5%</strong><small>Sobre el costo del repuesto</small></article>
+            <article class="stat-card"><span class="stat-label">Ganancia genérica</span><strong>$30.000</strong><small>Incell / AAA</small></article>
+            <article class="stat-card"><span class="stat-label">Ganancia OEM / original</span><strong>$40.000</strong><small>OEM, Premium, OLED / AMOLED</small></article>
+            <article class="stat-card"><span class="stat-label">Redondeo</span><strong>$5.000</strong><small>Siempre hacia arriba</small></article>
+          </div>
+          <p class="inline-note"><span>ⓘ</span> C/M se clasifica como OEM / Premium. S/M no crea una calidad adicional: se clasifica por Incell, AAA, OLED o AMOLED si aparece. Si no hay calidad identificable, debes seleccionarla manualmente.</p>
+        </article>
+        <article class="content-card" style="padding:22px;margin-bottom:18px">
+          <div class="card-heading"><div><h3>1. Cargar listado del proveedor</h3><p>Formatos admitidos: marca,referencia,precio (como el listado habitual del proveedor) o marca,modelo,servicio,referencia,precio. Puedes usar CSV separado por coma, punto y coma o tabulación.</p></div></div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0">
+            <input id="supplierFile" type="file" accept=".csv,.txt,text/csv,text/plain" class="button button-secondary" style="max-width:100%">
+            <button type="button" id="downloadSupplierTemplate" class="button button-secondary">Descargar plantilla CSV</button>
+          </div>
+          <label for="supplierInput" style="display:block;font-weight:600;margin:10px 0 6px">Contenido del listado</label>
+          <textarea id="supplierInput" rows="9" style="width:100%;min-height:180px;padding:14px;border:1px solid var(--border-color,#394150);border-radius:12px;background:var(--surface-2,#151923);color:inherit;font:inherit" placeholder="marca,referencia,precio&#10;HUAWEI,Magic 5 Lite,115&#10;HUAWEI,Y8P OLED,100&#10;HUAWEI,Y8P incell,35"></textarea>
+          <p class="table-footnote">Los precios abreviados de 1 a 9.999 se convierten a miles: 125 → $125.000. Los valores que ya estén completos se conservan. Si la columna se llama referencia, se interpreta como modelo y se separan etiquetas como OLED, Incell, AAA, C/M y S/M.</p>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px"><button type="button" id="processSupplierList" class="button button-primary">Procesar y calcular</button><button type="button" id="clearSupplierList" class="button button-secondary">Limpiar</button></div>
+          <div id="supplierCalcMessage" class="terms-message" role="status" aria-live="polite"></div>
+        </article>
+        <article class="content-card" style="padding:22px">
+          <div class="card-heading"><div><h3>2. Revisar resultados</h3><p>Verifica las calidades que no se hayan podido detectar antes de incorporar los precios.</p></div><span id="supplierCalcCount" class="mini-badge">0 registros</span></div>
+          <div id="supplierCalcSummary" class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(145px,1fr));margin:14px 0"></div>
+          <div id="supplierCalcTable" class="table-card"><p class="empty-state">Carga un listado y pulsa “Procesar y calcular”.</p></div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px"><button type="button" id="addCalculatedToCatalog" class="button button-primary" disabled>Agregar al catálogo (borrador)</button><button type="button" id="exportCalculatedCsv" class="button button-secondary" disabled>Exportar CSV compatible</button></div>
+          <p class="table-footnote">Agregar al catálogo solo modifica el borrador del administrador. Para publicar los precios, después debes pulsar “Guardar cambios” en la parte superior.</p>
+        </article>
+      </section>
+
       <section id="section-consultas" class="admin-section">
         <div class="section-toolbar"><div><span class="panel-kicker">ANÁLISIS DE USO</span><h2>Consultas del cotizador</h2><p>Qué equipos, repuestos y servicios consultan con más frecuencia. Solo se registran las selecciones válidas de catálogo; no se guardan nombres, teléfonos ni IP.</p></div><div class="toolbar-actions"><label class="period-select">Periodo <select id="consultaPeriodo"><option value="7">7 días</option><option value="30" selected>30 días</option><option value="90">90 días</option></select></label><button type="button" id="refreshConsultasButton" class="button button-secondary">↻ Actualizar</button></div></div>
         <div class="stats-grid consultation-stats-grid">
@@ -180,6 +216,6 @@
     </section>
   </div>
 
-  <script src="/assets/js/admin.js?v=20261016-4" defer></script>
+  <script src="/assets/js/admin.js?v=20261219-1" defer></script>
 </body>
 </html>
